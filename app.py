@@ -81,7 +81,28 @@ DEFAULT_SETTINGS = {
     "default_page": "live",
     "keep_on_top": False,
     "show_interface_comparison": True,
+    "excluded_processes": [],
 }
+
+
+def parse_excluded_processes(value: str | list[str]) -> list[str]:
+    """Normalize comma- or newline-separated process names for filtering."""
+    if isinstance(value, str):
+        names = value.replace("\n", ",").split(",")
+    elif isinstance(value, list):
+        names = value
+    else:
+        return []
+    result = []
+    seen = set()
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        normalized = name.strip().casefold()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
 
 
 def load_settings() -> dict:
@@ -100,6 +121,9 @@ def load_settings() -> dict:
             settings["keep_on_top"] = stored["keep_on_top"]
         if isinstance(stored.get("show_interface_comparison"), bool):
             settings["show_interface_comparison"] = stored["show_interface_comparison"]
+        settings["excluded_processes"] = parse_excluded_processes(
+            stored.get("excluded_processes", [])
+        )
     except (OSError, json.JSONDecodeError, AttributeError):
         pass
     return settings
@@ -127,11 +151,15 @@ def format_signed_bytes(value: float) -> str:
     return "0 B"
 
 
-def read_snapshot() -> dict:
+def read_snapshot(excluded_processes: list[str] | None = None) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(0.5)
         client.connect(SOCKET_PATH)
-        client.sendall(b"GET\n")
+        request = {
+            "command": "snapshot",
+            "excluded_processes": excluded_processes or [],
+        }
+        client.sendall(json.dumps(request).encode() + b"\n")
         chunks = []
         while True:
             chunk = client.recv(65536)
@@ -143,8 +171,14 @@ def read_snapshot() -> dict:
     return json.loads(b"".join(chunks).split(b"\n", 1)[0])
 
 
-def read_history(range_seconds: int, process_id: str) -> dict:
-    query = {"command": "history", "range_seconds": range_seconds}
+def read_history(
+    range_seconds: int, process_id: str, excluded_processes: list[str] | None = None
+) -> dict:
+    query = {
+        "command": "history",
+        "range_seconds": range_seconds,
+        "excluded_processes": excluded_processes or [],
+    }
     if process_id and process_id != "all":
         pid, start_ticks = process_id.split(":", 1)
         query.update(pid=int(pid), start_ticks=int(start_ticks))
@@ -163,11 +197,12 @@ def read_history(range_seconds: int, process_id: str) -> dict:
     return json.loads(b"".join(chunks).split(b"\n", 1)[0])
 
 
-def read_today() -> dict:
+def read_today(excluded_processes: list[str] | None = None) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(1)
         client.connect(SOCKET_PATH)
-        client.sendall(b'{"command":"today"}\n')
+        request = {"command": "today", "excluded_processes": excluded_processes or []}
+        client.sendall(json.dumps(request).encode() + b"\n")
         chunks = []
         while True:
             chunk = client.recv(65536)
@@ -270,6 +305,16 @@ window { background-color: #f3f6fb; color: #172033; }
 .process:hover { background-color: #f8faff; border-color: #c8d7ee; }
 .process-name { font-size: 12px; font-weight: 600; color: #202c40; }
 .process-detail { font-size: 10px; color: #647187; }
+.panel textview.exclusion-editor,
+.panel textview.exclusion-editor text {
+  background-color: #ffffff;
+  color: #26344c;
+  text-shadow: none;
+}
+.panel textview.exclusion-editor {
+  border: 1px solid #d7dfeb;
+  border-radius: 8px;
+}
 .notebook { background-color: #f3f6fb; }
 .notebook header { background-color: #e7edf6; border-radius: 11px; padding: 4px; }
 .notebook header tab {
@@ -372,6 +417,21 @@ window { background-color: #f3f6fb; color: #172033; }
   background-color: #315fba;
   color: #ffffff;
 }
+menu.process-exclusion-menu,
+menu.process-exclusion-menu menuitem,
+menu.process-exclusion-menu menuitem label {
+  background-image: none;
+  background-color: #ffffff;
+  color: #26344c;
+  text-shadow: none;
+}
+menu.process-exclusion-menu menuitem:hover,
+menu.process-exclusion-menu menuitem:selected,
+menu.process-exclusion-menu menuitem:hover label,
+menu.process-exclusion-menu menuitem:selected label {
+  background-color: #315fba;
+  color: #ffffff;
+}
 .panel switch:checked { background-color: #315fba; }
 .panel scrolledwindow { background-color: transparent; border: 0; }
 .error { color: #a32020; }
@@ -431,12 +491,14 @@ class NetmeterApp:
         self.today_timer_id = None
         self.domains_timer_id = None
         self.history_timer_id = None
+        self.excluded_processes_timeout_id = None
         self.live_refresh_combo = None
         self.summary_refresh_combo = None
         self.sort_combo = None
         self.default_page_combo = None
         self.keep_on_top_switch = None
         self.show_interface_comparison_switch = None
+        self.excluded_processes_buffer = None
         self.settings_status = None
         self.live_hint_label = None
 
@@ -540,7 +602,7 @@ class NetmeterApp:
         row_heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         section = Gtk.Label(label="Procesos", xalign=0)
         section.get_style_context().add_class("section-title")
-        sort_hint = Gtk.Label(label="ordenados por consumo", xalign=1)
+        sort_hint = Gtk.Label(label="clic derecho para excluir", xalign=1)
         sort_hint.get_style_context().add_class("subtitle")
         row_heading.pack_start(section, True, True, 0)
         row_heading.pack_start(sort_hint, False, False, 0)
@@ -669,6 +731,28 @@ class NetmeterApp:
             self.show_interface_comparison_switch,
         )
 
+        exclusion_label = Gtk.Label(label="Excluir procesos del conteo por proceso", xalign=0)
+        exclusion_label.get_style_context().add_class("section-title")
+        page.pack_start(exclusion_label, False, False, 2)
+        excluded_processes_view = Gtk.TextView()
+        excluded_processes_view.get_style_context().add_class("exclusion-editor")
+        excluded_processes_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        excluded_processes_view.set_size_request(-1, 58)
+        self.excluded_processes_buffer = excluded_processes_view.get_buffer()
+        self.excluded_processes_buffer.set_text(", ".join(self.settings["excluded_processes"]))
+        page.pack_start(excluded_processes_view, False, False, 0)
+        exclusion_note = Gtk.Label(
+            label=(
+                "Escribe los nombres que aparecen en la lista de procesos, separados por comas o líneas "
+                "(por ejemplo, openvpn). No distingue mayúsculas. Se ocultan y restan de En vivo, Hoy e Historial; "
+                "los datos guardados se conservan. Dominios no cambia."
+            ),
+            xalign=0,
+        )
+        exclusion_note.get_style_context().add_class("subtitle")
+        exclusion_note.set_line_wrap(True)
+        page.pack_start(exclusion_note, False, False, 0)
+
         page.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
         storage_title = Gtk.Label(label="Almacenamiento", xalign=0)
         storage_title.get_style_context().add_class("section-title")
@@ -701,6 +785,8 @@ class NetmeterApp:
         self.default_page_combo.connect("changed", self.on_settings_changed)
         self.keep_on_top_switch.connect("notify::active", self.on_settings_changed)
         self.show_interface_comparison_switch.connect("notify::active", self.on_settings_changed)
+        self.excluded_processes_buffer.connect("changed", self.on_excluded_processes_changed)
+        excluded_processes_view.connect("focus-out-event", self.on_settings_changed)
         settings_scroller = Gtk.ScrolledWindow()
         settings_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         settings_scroller.set_min_content_height(220)
@@ -789,6 +875,9 @@ class NetmeterApp:
         page.pack_start(row, False, False, 0)
 
     def on_settings_changed(self, *_args) -> None:
+        if self.excluded_processes_timeout_id:
+            GLib.source_remove(self.excluded_processes_timeout_id)
+            self.excluded_processes_timeout_id = None
         self.settings.update(
             {
                 "refresh_seconds": int(self.live_refresh_combo.get_active_id()),
@@ -797,6 +886,11 @@ class NetmeterApp:
                 "default_page": self.default_page_combo.get_active_id(),
                 "keep_on_top": self.keep_on_top_switch.get_active(),
                 "show_interface_comparison": self.show_interface_comparison_switch.get_active(),
+                "excluded_processes": parse_excluded_processes(
+                    self.excluded_processes_buffer.get_text(
+                        *self.excluded_processes_buffer.get_bounds(), True
+                    )
+                ),
             }
         )
         if self.window:
@@ -826,8 +920,22 @@ class NetmeterApp:
             self.refresh()
         elif self.notebook and self.notebook.get_current_page() == 1:
             self.refresh_today()
+        elif self.notebook and self.notebook.get_current_page() == 2:
+            self.refresh_history()
         elif self.notebook and self.notebook.get_current_page() == 3:
             self.refresh_domains()
+
+    def on_excluded_processes_changed(self, *_args) -> None:
+        if self.excluded_processes_timeout_id:
+            GLib.source_remove(self.excluded_processes_timeout_id)
+        self.excluded_processes_timeout_id = GLib.timeout_add(
+            400, self.save_excluded_processes
+        )
+
+    def save_excluded_processes(self) -> bool:
+        self.excluded_processes_timeout_id = None
+        self.on_settings_changed()
+        return GLib.SOURCE_REMOVE
 
     def apply_refresh_settings(self) -> None:
         if self.live_timer_id:
@@ -884,7 +992,7 @@ class NetmeterApp:
 
     def refresh(self) -> bool:
         try:
-            data = read_snapshot()
+            data = read_snapshot(self.settings["excluded_processes"])
             self.last_error = ""
             self.status_label.set_text(data.get("message", "Midiendo"))
             self.status_label.get_style_context().remove_class("error")
@@ -1172,7 +1280,7 @@ class NetmeterApp:
         if not self.today_process_box:
             return
         try:
-            data = read_today()
+            data = read_today(self.settings["excluded_processes"])
             self.today_summary.set_text(
                 f"Total de hoy   ↓ {format_bytes(data.get('received_bytes', 0))}   "
                 f"↑ {format_bytes(data.get('sent_bytes', 0))}"
@@ -1232,7 +1340,8 @@ class NetmeterApp:
         try:
             self.history_range = int(self.range_combo.get_active_id())
             selected = self.process_combo.get_active_id() or "all"
-            data = read_history(self.history_range, selected)
+            excluded_processes = self.settings["excluded_processes"]
+            data = read_history(self.history_range, selected, excluded_processes)
             self.history_samples = data.get("samples", [])
             processes = data.get("processes", [])
             new_ids = [f"{p['pid']}:{p['start_ticks']}" for p in processes]
@@ -1252,7 +1361,9 @@ class NetmeterApp:
                 self.process_combo.set_active_id(selected)
                 self.process_combo.handler_unblock(self.process_changed_handler)
                 if selection_was_removed:
-                    self.history_samples = read_history(self.history_range, "all").get("samples", [])
+                    self.history_samples = read_history(
+                        self.history_range, "all", excluded_processes
+                    ).get("samples", [])
             self.update_history_summary(selected)
             self.history_chart.queue_draw()
         except Exception as exc:
@@ -1355,8 +1466,37 @@ class NetmeterApp:
             labels.pack_start(name, False, False, 0)
             labels.pack_start(detail, False, False, 0)
             item.pack_start(labels, True, True, 0)
-            self.process_box.pack_start(item, False, False, 0)
+            row_event = Gtk.EventBox()
+            row_event.set_visible_window(False)
+            row_event.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+            row_event.connect(
+                "button-press-event", self.on_process_row_button_press, row["name"]
+            )
+            row_event.add(item)
+            self.process_box.pack_start(row_event, False, False, 0)
         self.process_box.show_all()
+
+    def on_process_row_button_press(self, _widget, event, process_name: str) -> bool:
+        if event.button != 3:
+            return False
+        menu = Gtk.Menu()
+        menu.get_style_context().add_class("process-exclusion-menu")
+        action = Gtk.MenuItem(label=f"Excluir «{process_name}» de las vistas por proceso")
+        action.connect("activate", self.exclude_process, process_name)
+        menu.append(action)
+        menu.show_all()
+        menu.popup(None, None, None, None, event.button, event.time)
+        return True
+
+    def exclude_process(self, _item, process_name: str) -> None:
+        excluded = parse_excluded_processes(
+            [*self.settings["excluded_processes"], process_name]
+        )
+        if excluded == self.settings["excluded_processes"]:
+            return
+        self.settings["excluded_processes"] = excluded
+        self.excluded_processes_buffer.set_text(", ".join(excluded))
+        self.on_settings_changed()
 
     def process_sort_value(self, row: dict) -> int:
         if self.settings["sort_by"] == "download":

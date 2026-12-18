@@ -1,3 +1,5 @@
+import sqlite3
+import time
 import unittest
 from unittest.mock import patch
 
@@ -40,6 +42,52 @@ class CollectorTests(unittest.TestCase):
         rows = collector.snapshot()["processes"]
         self.assertEqual({row["start_ticks"] for row in rows}, {10, 11})
         self.assertEqual(collector.snapshot()["sent_bytes"], 30)
+
+    def test_snapshot_excludes_process_names_without_counting_them_in_totals(self):
+        collector = Collector()
+        identities = {101: (10, "openvpn"), 202: (20, "browser")}
+        with patch("collector.proc_identity", side_effect=lambda pid: identities[pid]):
+            collector.add_event("sent", 101, 1000)
+            collector.add_event("received", 101, 2000)
+            collector.add_event("sent", 202, 30)
+            collector.add_event("received", 202, 40)
+            collector.flush_tick()
+
+        snapshot = collector.snapshot(["OpenVPN"])
+        self.assertEqual([row["name"] for row in snapshot["processes"]], ["browser"])
+        self.assertEqual(snapshot["sent_bytes"], 30)
+        self.assertEqual(snapshot["received_bytes"], 40)
+        self.assertEqual(collector.snapshot()["sent_bytes"], 1030)
+
+    def test_history_and_today_exclusions_apply_to_stored_data_dynamically(self):
+        collector = Collector()
+        collector.history_db = sqlite3.connect(":memory:")
+        collector.history_db.execute(
+            "CREATE TABLE traffic_history (bucket INTEGER, pid INTEGER, start_ticks INTEGER, "
+            "name TEXT, received_bytes INTEGER, sent_bytes INTEGER, "
+            "PRIMARY KEY(bucket, pid, start_ticks))"
+        )
+        bucket = int(time.time() // 60 * 60)
+        collector.history_db.executemany(
+            "INSERT INTO traffic_history VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (bucket, 101, 10, "openvpn", 200, 300),
+                (bucket, 202, 20, "browser", 40, 60),
+            ],
+        )
+
+        today = collector.today_snapshot(["OPENVPN"])
+        self.assertEqual((today["received_bytes"], today["sent_bytes"]), (40, 60))
+        self.assertEqual([row["name"] for row in today["processes"]], ["browser"])
+
+        history = collector.history_snapshot(3600, excluded_processes=["openvpn"])
+        self.assertEqual([row["name"] for row in history["processes"]], ["browser"])
+        self.assertEqual(sum(row["received_bytes"] for row in history["samples"]), 40)
+        self.assertEqual(sum(row["sent_bytes"] for row in history["samples"]), 60)
+
+        unfiltered_today = collector.today_snapshot()
+        self.assertEqual((unfiltered_today["received_bytes"], unfiltered_today["sent_bytes"]), (240, 360))
+        collector.history_db.close()
 
     def test_reads_real_proc_identity(self):
         import os

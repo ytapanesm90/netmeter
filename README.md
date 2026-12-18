@@ -55,6 +55,7 @@ La atribución de **Dominios** es aproximada. Netmeter asocia las IP observadas 
 
 - **Base de datos:** `/var/lib/netmeter/history.sqlite3`. Guarda las muestras por proceso y los acumulados por destino, incluso si se cierra el panel o se reinicia el equipo.
 - **Preferencias:** `~/.config/netmeter/settings.json`. Son específicas del usuario.
+- **Excluir procesos:** en Configuración, escribe los nombres separados por comas o líneas, por ejemplo `openvpn`. La coincidencia no distingue mayúsculas. Esos procesos se ocultan y restan de En vivo, Hoy e Historial; las muestras se conservan y el filtro también se aplica al historial anterior. Dominios no se filtra por proceso.
 - **Retención:** el servicio elimina automáticamente datos anteriores a siete días aproximadamente una vez por hora.
 - **Reconstruir base · conservar últimos 7 días:** crea una base nueva conservando los registros recientes para recuperar espacio.
 - **Borrar historial guardado:** elimina los datos históricos de procesos y dominios. La medición en vivo y las preferencias se mantienen.

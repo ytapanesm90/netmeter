@@ -38,6 +38,30 @@ DEST6_ROW_RE = re.compile(
 DOMAIN_FALLBACK = "Destino sin identificar"
 
 
+def normalize_excluded_processes(values: Any) -> list[str]:
+    """Return unique, case-insensitive process names from a client request."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    names = []
+    seen = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        name = value.strip().casefold()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def sql_excluded_names(values: Any) -> tuple[str, tuple[str, ...]]:
+    names = normalize_excluded_processes(values)
+    if not names:
+        return "", ()
+    placeholders = ", ".join("?" for _ in names)
+    return f" AND name COLLATE NOCASE NOT IN ({placeholders})", tuple(names)
+
+
 def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
     """Decode a DNS name, following compression pointers safely."""
     labels: list[str] = []
@@ -459,8 +483,9 @@ class Collector:
                 stats.sent_bps = 0.0
                 stats.received_bps = 0.0
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, excluded_processes: Any = None) -> dict[str, Any]:
         with self.lock:
+            excluded = set(normalize_excluded_processes(excluded_processes))
             rows = [
                 {
                     "pid": p.pid,
@@ -472,6 +497,7 @@ class Collector:
                     "received_bps": round(p.received_bps, 1),
                 }
                 for p in self.processes.values()
+                if p.name.casefold() not in excluded
             ]
             rows.sort(key=lambda r: r["sent_bytes"] + r["received_bytes"], reverse=True)
             top_process = max(
@@ -504,45 +530,49 @@ class Collector:
             }
 
     def history_snapshot(
-        self, range_seconds: int, process: tuple[int, int] | None = None
+        self,
+        range_seconds: int,
+        process: tuple[int, int] | None = None,
+        excluded_processes: Any = None,
     ) -> dict[str, Any]:
         if range_seconds not in HISTORY_RANGES:
             range_seconds = 3600
         interval = HISTORY_RANGES[range_seconds]
         end = int(time.time() // interval * interval)
         start = end - range_seconds
+        excluded_clause, excluded_params = sql_excluded_names(excluded_processes)
         with self.lock:
             if not self.history_db:
                 return {"status": "unavailable", "samples": []}
             processes = self.history_db.execute(
-                """
+                f"""
                 SELECT pid, start_ticks, name, SUM(received_bytes + sent_bytes) AS total
-                FROM traffic_history WHERE bucket >= ? AND bucket <= ?
+                FROM traffic_history WHERE bucket >= ? AND bucket <= ?{excluded_clause}
                 GROUP BY pid, start_ticks ORDER BY total DESC LIMIT 100
                 """,
-                (start, end),
+                (start, end, *excluded_params),
             ).fetchall()
             if process is None:
                 rows = self.history_db.execute(
-                    """
+                    f"""
                     SELECT bucket - (bucket % ?) AS point,
                            SUM(received_bytes), SUM(sent_bytes)
                     FROM traffic_history
-                    WHERE bucket >= ? AND bucket <= ?
+                    WHERE bucket >= ? AND bucket <= ?{excluded_clause}
                     GROUP BY point ORDER BY point
                     """,
-                    (interval, start, end),
+                    (interval, start, end, *excluded_params),
                 ).fetchall()
             else:
                 rows = self.history_db.execute(
-                    """
+                    f"""
                     SELECT bucket - (bucket % ?) AS point,
                            SUM(received_bytes), SUM(sent_bytes)
                     FROM traffic_history
-                    WHERE bucket >= ? AND bucket <= ? AND pid = ? AND start_ticks = ?
+                    WHERE bucket >= ? AND bucket <= ? AND pid = ? AND start_ticks = ?{excluded_clause}
                     GROUP BY point ORDER BY point
                     """,
-                    (interval, start, end, process[0], process[1]),
+                    (interval, start, end, process[0], process[1], *excluded_params),
                 ).fetchall()
         values = {
             int(point): (int(received or 0), int(sent or 0))
@@ -565,34 +595,35 @@ class Collector:
             "samples": samples,
         }
 
-    def today_snapshot(self) -> dict[str, Any]:
+    def today_snapshot(self, excluded_processes: Any = None) -> dict[str, Any]:
         now = time.time()
         local_midnight = datetime.now().astimezone().replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         start = int(local_midnight.timestamp())
         end = int(now // 60 * 60)
+        excluded_clause, excluded_params = sql_excluded_names(excluded_processes)
         with self.lock:
             if not self.history_db:
                 return {"status": "unavailable", "processes": []}
             totals = self.history_db.execute(
-                """
+                f"""
                 SELECT SUM(received_bytes), SUM(sent_bytes)
-                FROM traffic_history WHERE bucket >= ? AND bucket <= ?
+                FROM traffic_history WHERE bucket >= ? AND bucket <= ?{excluded_clause}
                 """,
-                (start, end),
+                (start, end, *excluded_params),
             ).fetchone()
             rows = self.history_db.execute(
-                """
+                f"""
                 SELECT pid, start_ticks, MAX(name),
                        SUM(received_bytes), SUM(sent_bytes)
                 FROM traffic_history
-                WHERE bucket >= ? AND bucket <= ?
+                WHERE bucket >= ? AND bucket <= ?{excluded_clause}
                 GROUP BY pid, start_ticks
                 ORDER BY SUM(received_bytes + sent_bytes) DESC
                 LIMIT 100
                 """,
-                (start, end),
+                (start, end, *excluded_params),
             ).fetchall()
         return {
             "status": "ok",
@@ -976,8 +1007,11 @@ class Collector:
                         else:
                             query = json.loads(request)
                             command = query.get("command")
-                            if command == "today":
-                                response = self.today_snapshot()
+                            excluded_processes = query.get("excluded_processes", [])
+                            if command == "snapshot":
+                                response = self.snapshot(excluded_processes)
+                            elif command == "today":
+                                response = self.today_snapshot(excluded_processes)
                             elif command == "domains":
                                 response = self.domains_snapshot()
                             elif command == "clear_history":
@@ -988,7 +1022,11 @@ class Collector:
                                 process = None
                                 if query.get("pid") is not None and query.get("start_ticks") is not None:
                                     process = (int(query["pid"]), int(query["start_ticks"]))
-                                response = self.history_snapshot(int(query.get("range_seconds", 3600)), process)
+                                response = self.history_snapshot(
+                                    int(query.get("range_seconds", 3600)),
+                                    process,
+                                    excluded_processes,
+                                )
                             else:
                                 continue
                         conn.sendall(json.dumps(response).encode() + b"\n")
