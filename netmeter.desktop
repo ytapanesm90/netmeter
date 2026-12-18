@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Netmeter
+Comment=Consumo de internet por proceso
+Exec=/usr/local/lib/netmeter/app.py
+Icon=io.netmeter.Netmeter
+Terminal=false
+Categories=Network;Monitor;
+X-GNOME-Autostart-enabled=true

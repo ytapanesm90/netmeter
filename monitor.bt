@@ -1,0 +1,148 @@
+/*
+ * Track IPv4/IPv6 destinations for TCP and connected UDP sockets. The collector
+ * resolves these addresses against DNS answers captured from the host.
+ */
+kprobe:tcp_sendmsg
+{
+  if (((struct sock *)arg0)->__sk_common.skc_family == 10) {
+    @send_is_v6[tid] = 1;
+    @send_v6_0[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[0];
+    @send_v6_1[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[1];
+    @send_v6_2[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[2];
+    @send_v6_3[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[3];
+  } else {
+    @send_is_v6[tid] = 0;
+    @send_dest[tid] = ((struct sock *)arg0)->__sk_common.skc_daddr;
+  }
+}
+
+kretfunc:tcp_sendmsg
+{
+  if (retval > 0) {
+    @sent[pid] = sum(retval);
+    if (@send_is_v6[tid]) {
+      @sent_dest6[pid, @send_v6_0[tid], @send_v6_1[tid], @send_v6_2[tid], @send_v6_3[tid]] = sum(retval);
+    } else if (@send_dest[tid]) {
+      @sent_dest[pid, @send_dest[tid]] = sum(retval);
+    }
+  }
+  delete(@send_dest[tid]);
+  delete(@send_is_v6[tid]);
+  delete(@send_v6_0[tid]);
+  delete(@send_v6_1[tid]);
+  delete(@send_v6_2[tid]);
+  delete(@send_v6_3[tid]);
+}
+
+kprobe:tcp_recvmsg
+{
+  if (((struct sock *)arg0)->__sk_common.skc_family == 10) {
+    @receive_is_v6[tid] = 1;
+    @receive_v6_0[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[0];
+    @receive_v6_1[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[1];
+    @receive_v6_2[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[2];
+    @receive_v6_3[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[3];
+  } else {
+    @receive_is_v6[tid] = 0;
+    @receive_dest[tid] = ((struct sock *)arg0)->__sk_common.skc_daddr;
+  }
+}
+
+kretfunc:tcp_recvmsg
+{
+  if (retval > 0) {
+    @received[pid] = sum(retval);
+    if (@receive_is_v6[tid]) {
+      @received_dest6[pid, @receive_v6_0[tid], @receive_v6_1[tid], @receive_v6_2[tid], @receive_v6_3[tid]] = sum(retval);
+    } else if (@receive_dest[tid]) {
+      @received_dest[pid, @receive_dest[tid]] = sum(retval);
+    }
+  }
+  delete(@receive_dest[tid]);
+  delete(@receive_is_v6[tid]);
+  delete(@receive_v6_0[tid]);
+  delete(@receive_v6_1[tid]);
+  delete(@receive_v6_2[tid]);
+  delete(@receive_v6_3[tid]);
+}
+
+kprobe:udp_sendmsg
+{
+  if (((struct sock *)arg0)->__sk_common.skc_family == 10) {
+    @send_is_v6[tid] = 1;
+    @send_v6_0[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[0];
+    @send_v6_1[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[1];
+    @send_v6_2[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[2];
+    @send_v6_3[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[3];
+  } else {
+    @send_is_v6[tid] = 0;
+    @send_dest[tid] = ((struct sock *)arg0)->__sk_common.skc_daddr;
+  }
+}
+
+kretfunc:udp_sendmsg
+{
+  if (retval > 0) {
+    @sent[pid] = sum(retval);
+    if (@send_is_v6[tid]) {
+      @sent_dest6[pid, @send_v6_0[tid], @send_v6_1[tid], @send_v6_2[tid], @send_v6_3[tid]] = sum(retval);
+    } else if (@send_dest[tid]) {
+      @sent_dest[pid, @send_dest[tid]] = sum(retval);
+    }
+  }
+  delete(@send_dest[tid]);
+  delete(@send_is_v6[tid]);
+  delete(@send_v6_0[tid]);
+  delete(@send_v6_1[tid]);
+  delete(@send_v6_2[tid]);
+  delete(@send_v6_3[tid]);
+}
+
+kprobe:udp_recvmsg
+{
+  if (((struct sock *)arg0)->__sk_common.skc_family == 10) {
+    @receive_is_v6[tid] = 1;
+    @receive_v6_0[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[0];
+    @receive_v6_1[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[1];
+    @receive_v6_2[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[2];
+    @receive_v6_3[tid] = ((struct sock *)arg0)->__sk_common.skc_v6_daddr.in6_u.u6_addr32[3];
+  } else {
+    @receive_is_v6[tid] = 0;
+    @receive_dest[tid] = ((struct sock *)arg0)->__sk_common.skc_daddr;
+  }
+}
+
+kretfunc:udp_recvmsg
+{
+  if (retval > 0) {
+    @received[pid] = sum(retval);
+    if (@receive_is_v6[tid]) {
+      @received_dest6[pid, @receive_v6_0[tid], @receive_v6_1[tid], @receive_v6_2[tid], @receive_v6_3[tid]] = sum(retval);
+    } else if (@receive_dest[tid]) {
+      @received_dest[pid, @receive_dest[tid]] = sum(retval);
+    }
+  }
+  delete(@receive_dest[tid]);
+  delete(@receive_is_v6[tid]);
+  delete(@receive_v6_0[tid]);
+  delete(@receive_v6_1[tid]);
+  delete(@receive_v6_2[tid]);
+  delete(@receive_v6_3[tid]);
+}
+
+interval:s:1
+{
+  print(@sent);
+  clear(@sent);
+  print(@received);
+  clear(@received);
+  print(@sent_dest);
+  clear(@sent_dest);
+  print(@received_dest);
+  clear(@received_dest);
+  print(@sent_dest6);
+  clear(@sent_dest6);
+  print(@received_dest6);
+  clear(@received_dest6);
+  printf("TICK\n");
+}
